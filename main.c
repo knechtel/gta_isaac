@@ -66,7 +66,7 @@ enum { CAR_CIVIL, CAR_POLICE };
 enum { AI_NONE, AI_TRAFFIC, AI_POLICE, AI_PLAYER };
 
 typedef struct {
-    int active, type, ai, dir, nx, nz, direct, model;
+    int active, type, ai, dir, nx, nz, direct, model, rainbow;
     float x, z, a, speed, hp, maxHp, r, g, b;
     float blockedT, ignoreT, wreck, shootT, stuckT, roadT, lastX, lastZ;
 } Car;
@@ -146,6 +146,21 @@ static const float CARCOL[][3] = {{0.85f, 0.1f, 0.1f}, {0.1f, 0.3f, 0.85f}, {0.9
                                   {0.92f, 0.92f, 0.92f}, {0.13f, 0.13f, 0.13f}, {0.95f, 0.45f, 0.1f}, {0.55f, 0.2f, 0.65f},
                                   {0.9f, 0.15f, 0.5f}, {0.2f, 0.75f, 0.8f}};
 #define NCOLORS ((int)(sizeof CARCOL / sizeof CARCOL[0]))
+#define RAINBOW NCOLORS            /* opcao extra da garagem: pintura arco-iris */
+#define NGCOLORS (NCOLORS + 1)
+/* cor do arco-iris: matiz 0..1 -> rgb */
+static void hue2rgb(float h, float *r, float *g, float *b) {
+    h = (h - floorf(h)) * 6;
+    int i = (int)h; float f = h - i, q = 1 - f;
+    switch (i % 6) {
+    case 0: *r = 1; *g = f; *b = 0; break;
+    case 1: *r = q; *g = 1; *b = 0; break;
+    case 2: *r = 0; *g = 1; *b = f; break;
+    case 3: *r = 0; *g = q; *b = 1; break;
+    case 4: *r = f; *g = 0; *b = 1; break;
+    default: *r = 1; *g = 0; *b = q; break;
+    }
+}
 
 static int inGarage = 1, gModel = 0, gColor = 0, myCar = -1;
 static float introT = 0;            /* abertura com o mascote; acaba em INTRO_LEN */
@@ -358,6 +373,10 @@ static void drawCar(Car *c) {
     glTranslatef(c->x, groundY(c->x, c->z), c->z);
     glRotatef(c->a * 57.29578f, 0, 1, 0);
     float r = c->r * k, g = c->g * k, b = c->b * k;
+    if (c->rainbow && c->wreck <= 0) {               /* a pintura troca de cor sem parar */
+        hue2rgb(gtime * 0.25f + c->x * 0.004f, &r, &g, &b);
+        r = 0.25f + 0.75f * r; g = 0.25f + 0.75f * g; b = 0.25f + 0.75f * b;
+    }
     glColor3f(r, g, b);
     if (c->model == M_FUSCA) {
         /* carroceria arredondada feita de degraus */
@@ -388,6 +407,17 @@ static void drawCar(Car *c) {
     } else {
         cbox(0, (bot + top) / 2, 0, Wd, m->hgt, L);
     }
+    if (c->rainbow && c->wreck <= 0) {               /* faixas do arco-iris nas laterais */
+        static const float rb[6][3] = {{0.95f, 0.1f, 0.1f}, {1, 0.55f, 0.05f}, {1, 0.92f, 0.1f},
+                                       {0.15f, 0.8f, 0.25f}, {0.15f, 0.4f, 0.95f}, {0.55f, 0.2f, 0.8f}};
+        float sw = c->model == M_FUSCA ? Wd * 0.8f + 0.02f : Wd + 0.02f;
+        float y0 = bot + 0.06f, bh = (m->hgt - 0.12f) / 6, sl = L * (c->model == M_FUSCA ? 0.45f : 0.8f);
+        for (int i = 0; i < 6; i++) {
+            glColor3f(rb[i][0], rb[i][1], rb[i][2]);
+            cbox(0, y0 + bh * (5 - i) + bh / 2, 0, sw, bh, sl);
+        }
+        glColor3f(r, g, b);
+    }
     if (c->type == CAR_POLICE && c->wreck <= 0) {
         glColor3f(0.08f, 0.1f, 0.25f); cbox(0, bot + m->hgt * 0.45f, 0, Wd + 0.02f, 0.3f, L * 0.5f); /* faixa */
     }
@@ -414,6 +444,16 @@ static void drawCar(Car *c) {
     glColor3f(0.12f * k + 0.05f, 0.16f * k + 0.05f, 0.22f * k + 0.05f);
     cbox(0, top + m->cabH / 2, m->cabZ, Wd * 0.92f, m->cabH, m->cabL);  /* vidros */
     glColor3f(r, g, b); cbox(0, cabTop + 0.04f, m->cabZ - 0.05f, Wd * 0.9f, 0.1f, m->cabL * 0.9f); /* teto */
+    }
+    if (c->rainbow && c->wreck <= 0) {                             /* arco-iris no teto */
+        static const float rb[6][3] = {{0.95f, 0.1f, 0.1f}, {1, 0.55f, 0.05f}, {1, 0.92f, 0.1f},
+                                       {0.15f, 0.8f, 0.25f}, {0.15f, 0.4f, 0.95f}, {0.55f, 0.2f, 0.8f}};
+        float ry = c->model == M_FUSCA ? top + 0.75f : cabTop + 0.1f;
+        float rw = (c->model == M_FUSCA ? Wd * 0.55f : Wd * 0.9f) / 6, rl = m->cabL * (c->model == M_FUSCA ? 0.6f : 0.9f);
+        for (int i = 0; i < 6; i++) {
+            glColor3f(rb[i][0], rb[i][1], rb[i][2]);
+            cbox(-rw * 3 + rw * (i + 0.5f), ry, m->cabZ - 0.05f, rw, 0.02f, rl);
+        }
     }
     if (c->model == M_ESPORTIVO) {                                 /* aerofolio */
         glColor3f(0.08f, 0.08f, 0.08f);
@@ -938,7 +978,8 @@ static void spawnMyCar(void) {
     c->active = 1; c->type = CAR_CIVIL; c->ai = AI_NONE; c->model = gModel;
     c->hp = c->maxHp = MODELS[gModel].hp;
     c->x = sx; c->z = sz; c->a = 0;
-    c->r = CARCOL[gColor][0]; c->g = CARCOL[gColor][1]; c->b = CARCOL[gColor][2];
+    if (gColor == RAINBOW) { c->rainbow = 1; c->r = 1; c->g = 0.3f; c->b = 0.6f; }
+    else { c->r = CARCOL[gColor][0]; c->g = CARCOL[gColor][1]; c->b = CARCOL[gColor][2]; }
     myCar = (int)(c - cars);
 }
 
@@ -2273,7 +2314,8 @@ static void renderGarage(void) {
 
     Car g; memset(&g, 0, sizeof g);
     g.active = 1; g.type = CAR_CIVIL; g.model = gModel; g.x = 0; g.z = 0; g.a = ang;
-    g.r = CARCOL[gColor][0]; g.g = CARCOL[gColor][1]; g.b = CARCOL[gColor][2];
+    if (gColor == RAINBOW) { g.rainbow = 1; g.r = 1; g.g = 0.3f; g.b = 0.6f; }
+    else { g.r = CARCOL[gColor][0]; g.g = CARCOL[gColor][1]; g.b = CARCOL[gColor][2]; }
     glPushMatrix(); glTranslatef(0, 0.06f, 0); drawCar(&g); glPopMatrix();
 
     /* luz do teto */
@@ -2304,11 +2346,17 @@ static void renderGarage(void) {
     statBar(px, py + 170, "CONTROLE", (m->turn - 1.4f) / 1.2f);
     statBar(px, py + 205, "RESISTENCIA", m->hp / 180);
     text(px, py + 250, 2, "COR:", 0.85f, 0.85f, 0.9f);
-    for (int i = 0; i < NCOLORS; i++) {
-        float cx = px + 60 + i * 34;
+    for (int i = 0; i < NGCOLORS; i++) {
+        float cx = px + 60 + i * 32;
         if (i == gColor) { glColor4f(1, 1, 1, 1); rect(cx - 3, py + 243, 30, 30); }
-        glColor4f(CARCOL[i][0], CARCOL[i][1], CARCOL[i][2], 1); rect(cx, py + 246, 24, 24);
+        if (i == RAINBOW) {                              /* quadradinho listrado */
+            for (int s = 0; s < 6; s++) {
+                float rr, gg, bb; hue2rgb(s / 6.0f + gtime * 0.25f, &rr, &gg, &bb);
+                glColor4f(rr, gg, bb, 1); rect(cx, py + 246 + s * 4, 24, 4);
+            }
+        } else { glColor4f(CARCOL[i][0], CARCOL[i][1], CARCOL[i][2], 1); rect(cx, py + 246, 24, 24); }
     }
+    if (gColor == RAINBOW) text(px + 60, py + 280, 2, "ARCO-IRIS!", 1, 0.85f, 0.3f);
     snprintf(b, sizeof b, "%d / %d", gModel + 1, NGARAGE);
     text(px + 410 - textW(b, 2), py + 288, 2, b, 0.6f, 0.6f, 0.6f);
 
@@ -2412,8 +2460,8 @@ static void endIntro(void) {
 static void garageKey(SDL_Scancode sc) {
     if (sc == SDL_SCANCODE_A || sc == SDL_SCANCODE_LEFT) gModel = (gModel + NGARAGE - 1) % NGARAGE;
     else if (sc == SDL_SCANCODE_D || sc == SDL_SCANCODE_RIGHT) gModel = (gModel + 1) % NGARAGE;
-    else if (sc == SDL_SCANCODE_W || sc == SDL_SCANCODE_UP) gColor = (gColor + NCOLORS - 1) % NCOLORS;
-    else if (sc == SDL_SCANCODE_S || sc == SDL_SCANCODE_DOWN) gColor = (gColor + 1) % NCOLORS;
+    else if (sc == SDL_SCANCODE_W || sc == SDL_SCANCODE_UP) gColor = (gColor + NGCOLORS - 1) % NGCOLORS;
+    else if (sc == SDL_SCANCODE_S || sc == SDL_SCANCODE_DOWN) gColor = (gColor + 1) % NGCOLORS;
     else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER || sc == SDL_SCANCODE_SPACE) leaveGarage();
 }
 
