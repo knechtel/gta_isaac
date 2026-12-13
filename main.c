@@ -13,6 +13,8 @@
  *                    cuidado com os tubaroes! (de para atirar neles da areia)
  *   Parceiro ....... o mascote da abertura te segue, nada junto e anda de carona
  *                    (os tubaroes tambem atacam ele; se pegarem, ele volta depois)
+ *   Jetski ......... na beira da praia (pontos azul-claros no mapa); E para subir, ate nadando
+ *   Relogio ........ o jogo comeca as 21h (noite); 1 hora = 30 s, o dia amanhece e anoitece
  *   Tab ............ soltar / prender o mouse
  *   Esc ............ sair
  */
@@ -107,7 +109,14 @@ static int mState;               /* 0 = buscar encomenda, 1 = entregar */
 static float mX, mZ, dX, dZ, mTime;
 static char msg[128];
 static float msgT, gtime, policeSpawnT, hintT = 14.0f;
-static GLuint cityList;
+static GLuint cityList, nightList;
+/* ciclo dia/noite: o jogo comeca as 21h; 1 hora do jogo = 30 s reais */
+#define HOUR_SECS 30.0f
+static float clockH = 21.0f;
+static float dayL = 0, duskL = 0;    /* 0 noite .. 1 dia; brilho do por/nascer do sol */
+#define MAXLAMP 120
+static float lampX[MAXLAMP], lampZ[MAXLAMP];
+static int nLamp;
 static float camX, camY = 6, camZ, camA;
 static int winW = W, winH = H;
 static float HW = W, HH = H;   /* tamanho logico do HUD */
@@ -115,7 +124,10 @@ static float HW = W, HH = H;   /* tamanho logico do HUD */
 static const int DX[4] = {1, 0, -1, 0}, DZ[4] = {0, 1, 0, -1};
 
 /* ------------------------------------------------------------- modelos de carro */
-enum { M_SEDAN, M_ESPORTIVO, M_MUSCLE, M_PICAPE, M_SUV, M_FUSCA, NMODELS };
+enum { M_SEDAN, M_ESPORTIVO, M_MUSCLE, M_PICAPE, M_SUV, M_FUSCA, M_JETSKI, NMODELS };
+#define NGARAGE (M_FUSCA + 1)   /* o jetski fica na praia, nao na garagem */
+#define NJET 4
+#define JET_MINX (SHORE - 1.5f)  /* jetski nao sobe na areia */
 typedef struct {
     const char *name, *desc;
     float len, wid, hgt, cabH, cabZ, cabL; /* forma */
@@ -128,6 +140,7 @@ static const CarModel MODELS[NMODELS] = {
     {"PICAPE",    "LENTA, MAS AGUENTA PANCADA",    5.0f, 2.10f, 0.80f, 0.60f,  0.55f, 1.6f, 42, 25, 1.9f, 170},
     {"SUV",       "ROBUSTO E ESTAVEL",             4.7f, 2.15f, 0.85f, 0.65f, -0.35f, 3.1f, 45, 28, 1.95f, 145},
     {"FUSCA",     "PEQUENO, CHARMOSO E VALENTE",   4.0f, 1.85f, 0.55f, 0.55f, -0.25f, 1.9f, 40, 25, 2.45f, 95},
+    {"JETSKI",    "SO ANDA NA AGUA",               3.0f, 1.2f,  0.5f,  0.3f,   0.0f,  0.8f, 46, 34, 2.7f, 80},
 };
 static const float CARCOL[][3] = {{0.85f, 0.1f, 0.1f}, {0.1f, 0.3f, 0.85f}, {0.95f, 0.8f, 0.1f}, {0.1f, 0.6f, 0.2f},
                                   {0.92f, 0.92f, 0.92f}, {0.13f, 0.13f, 0.13f}, {0.95f, 0.45f, 0.1f}, {0.55f, 0.2f, 0.65f},
@@ -196,7 +209,11 @@ static int pushOut(float *x, float *z, float r) {
         }
     }
     float lo = -ROAD / 2 + r;
-    float sl = (x == &P.x || x == &B.x) ? SWIM_LIM : SEA_LIM; /* so gente a pe vai para o fundo */
+    float sl = (x == &P.x || x == &B.x) ? SWIM_LIM : SEA_LIM; /* so gente a pe (e jetski) vai para o fundo */
+    for (int i = 0; i < MAXCARS; i++) if (x == &cars[i].x && cars[i].model == M_JETSKI) {
+        sl = SWIM_LIM;
+        if (*x < JET_MINX) { *x = JET_MINX; hit = 1; }
+    }
     if (*x < lo) { *x = lo; hit = 1; } if (*x > sl - r) { *x = sl - r; hit = 1; }
     if (*z < lo) { *z = lo; hit = 1; } if (*z > DESERT_END - r) { *z = DESERT_END - r; hit = 1; }
     return hit;
@@ -264,9 +281,27 @@ static void drawHuman(float x, float z, float a, float anim, float sr, float sg,
 }
 
 /* nadador de brucos: corpo deitado logo abaixo da agua, bracos em crawl */
+/* ----------------------------------------------------------------- ondas */
+#define WAVE_K (2 * PI / 14.0f)    /* comprimento de onda 14 m */
+#define WAVE_W 2.2f                /* velocidade angular (ondas vindo pra praia) */
+static float wavePhase(float x, float z) { return WAVE_K * (x - SHORE) + WAVE_W * gtime + 0.6f * sinf(z * 0.035f); }
+/* altura da agua: cresce perto da arrebentacao, zera na areia e some longe */
+static float waveH(float x, float z) {
+    float d = x - SHORE;
+    if (d <= 0) return 0;
+    float amp = fminf(1, d / 6) * (d < 25 ? 0.55f : 0.55f - fminf(0.3f, (d - 25) * 0.004f));
+    if (d > 120) amp *= fmaxf(0, 1 - (d - 120) / 40);
+    float c = (sinf(wavePhase(x, z)) + 1) * 0.5f;
+    float h = amp * (c * c * 2 - 0.6f);                                  /* cristas pontudas */
+    h += 0.12f * fminf(1, d / 10) * sinf(0.31f * x + 0.4f * z - 1.3f * gtime) * (d > 120 ? fmaxf(0, 1 - (d - 120) / 40) : 1);
+    return h;
+}
+/* quanto a agua sobe na areia (vai e volta) */
+static float swash(float z) { return 2.6f + 2.6f * sinf(WAVE_W * 0.5f * gtime + z * 0.05f); }
+
 static void drawSwimmer(float x, float z, float a, float anim, float moving) {
     glPushMatrix();
-    glTranslatef(x, (moving ? -0.1f : -0.55f) + 0.06f * sinf(anim * 2), z);
+    glTranslatef(x, (moving ? -0.05f : -0.42f) + 0.06f * sinf(anim * 2) + waveH(x, z), z);
     glRotatef(a * 57.29578f, 0, 1, 0);
     glRotatef(moving ? 78 : 25, 1, 0, 0);      /* parado fica mais em pe, boiando */
     glTranslatef(0, -1.25f, 0);
@@ -287,7 +322,34 @@ static void drawSwimmer(float x, float z, float a, float anim, float moving) {
     glPopMatrix();
 }
 
+static void drawCar(Car *c);
+static void drawJetski(Car *c) {
+    float k = c->wreck > 0 ? 0.15f : 1.0f, r = c->r * k, g = c->g * k, b = c->b * k;
+    float fx = sinf(c->a), fz = cosf(c->a);
+    float hf = waveH(c->x + fx * 1.3f, c->z + fz * 1.3f), hb = waveH(c->x - fx * 1.3f, c->z - fz * 1.3f);
+    float y = (hf + hb) / 2 - 0.15f, pitch = atan2f(hf - hb, 2.6f) * 57.29578f;
+    if (c->speed > 15) pitch -= fminf(8, (c->speed - 15) * 0.4f);   /* empina o bico em alta */
+    glPushMatrix();
+    glTranslatef(c->x, y, c->z);
+    glRotatef(c->a * 57.29578f, 0, 1, 0);
+    glRotatef(pitch, 1, 0, 0);
+    glColor3f(0.95f * k, 0.95f * k, 0.95f * k);
+    cbox(0, 0.3f, -0.2f, 1.1f, 0.45f, 2.4f);                           /* casco */
+    cbox(0, 0.32f, 1.15f, 0.8f, 0.38f, 0.5f);                          /* bico */
+    cbox(0, 0.36f, 1.5f, 0.45f, 0.28f, 0.35f);
+    glColor3f(r, g, b);
+    cbox(0, 0.56f, 0.2f, 1.0f, 0.2f, 1.6f);                            /* carenagem colorida */
+    cbox(0.56f, 0.32f, -0.2f, 0.03f, 0.12f, 2.2f); cbox(-0.56f, 0.32f, -0.2f, 0.03f, 0.12f, 2.2f); /* faixas */
+    glColor3f(0.1f, 0.1f, 0.12f);
+    cbox(0, 0.72f, -0.45f, 0.5f, 0.16f, 1.2f);                         /* banco */
+    cbox(0, 0.9f, 0.75f, 0.12f, 0.45f, 0.12f);                         /* coluna do guidao */
+    cbox(0, 1.12f, 0.75f, 0.9f, 0.08f, 0.1f);                          /* guidao */
+    glColor3f(0.3f, 0.6f, 0.9f); cbox(0, 0.72f, 0.95f, 0.6f, 0.08f, 0.25f); /* para-brisa */
+    glPopMatrix();
+}
+
 static void drawCar(Car *c) {
+    if (c->model == M_JETSKI) { drawJetski(c); return; }
     const CarModel *m = &MODELS[c->model];
     float k = c->wreck > 0 ? 0.15f : 1.0f;
     float L = m->len, Wd = m->wid, bot = 0.4f, top = bot + m->hgt;
@@ -370,6 +432,8 @@ static void drawCar(Car *c) {
     float wx = c->model == M_FUSCA ? hw - 0.2f : hw - 0.05f;
     for (int sx = -1; sx <= 1; sx += 2)
         for (int sz = -1; sz <= 1; sz += 2) cbox(sx * wx, wr / 2, sz * L * 0.32f, 0.28f, wr, wr);
+    int glow = dayL < 0.6f && c->wreck <= 0;   /* farois acesos a noite */
+    if (glow) glDisable(GL_LIGHTING);
     if (c->model == M_FUSCA) {   /* farois redondos nos paralamas */
         float fz = L * 0.32f, fx = hw - 0.17f;
         glColor3f(1.0f * k, 1.0f * k, 0.8f * k);
@@ -383,6 +447,7 @@ static void drawCar(Car *c) {
     glColor3f(0.8f * k, 0.05f, 0.05f);
     cbox(0.7f, ly, -hl, 0.35f, 0.2f, 0.06f); cbox(-0.7f, ly, -hl, 0.35f, 0.2f, 0.06f);
     }
+    if (glow) glEnable(GL_LIGHTING);
     if (c->type == CAR_POLICE && c->wreck <= 0) {
         int on = ((int)(gtime * 6)) & 1;
         int siren = P.wanted > 0;
@@ -555,6 +620,47 @@ static void genCity(void) {
     genOutskirts();
 }
 
+static void addLamp(float x, float z) { if (nLamp < MAXLAMP) { lampX[nLamp] = x; lampZ[nLamp] = z; nLamp++; } }
+
+/* poste: base em (bx,bz), braco ate a lampada em (lx,lz) */
+static void drawLampPost(float bx, float bz, float lx, float lz, float baseY) {
+    glColor3f(0.25f, 0.25f, 0.28f);
+    cbox(bx, baseY + 3.2f, bz, 0.22f, 6.4f, 0.22f);
+    float dx = lx - bx, dz = lz - bz, len = sqrtf(dx * dx + dz * dz);
+    glPushMatrix(); glTranslatef((bx + lx) / 2, baseY + 6.3f, (bz + lz) / 2); glRotatef(atan2f(dx, dz) * 57.29578f, 0, 1, 0);
+    cbox(0, 0, 0, 0.15f, 0.15f, len + 0.15f);
+    glPopMatrix();
+    cbox(lx, baseY + 6.2f, lz, 0.6f, 0.25f, 0.6f);
+}
+
+/* janelas acesas: lista desenhada so a noite, sem luz */
+static void buildNightList(void) {
+    nightList = glGenLists(1);
+    glNewList(nightList, GL_COMPILE);
+    glBegin(GL_QUADS);
+    for (int i = 0; i < nb; i++) {
+        Building *q = &bl[i];
+        if (q->kind != K_PREDIO) continue;
+        for (float y = 3.0f; y < q->h - 2.0f; y += 3.6f)
+            for (int f = 0; f < 4; f++) {
+                float len = (f & 1) ? q->z1 - q->z0 : q->x1 - q->x0;
+                int n = (int)(len / 2.4f);
+                for (int w = 0; w < n; w++) {
+                    if (rand() % 100 < 45) continue;
+                    float t = rand() % 4 * 0.06f;
+                    glColor3f(1.0f - t * 0.5f, 0.85f - t, 0.45f + t * 0.8f);
+                    float a = (f & 1 ? q->z0 : q->x0) + (w + 0.2f) * len / n, b = a + len / n * 0.6f, y0 = y + 0.2f, y1 = y + 1.3f;
+                    if (f == 0) { float z = q->z0 - 0.08f; glVertex3f(a, y0, z); glVertex3f(b, y0, z); glVertex3f(b, y1, z); glVertex3f(a, y1, z); }
+                    if (f == 2) { float z = q->z1 + 0.08f; glVertex3f(a, y0, z); glVertex3f(b, y0, z); glVertex3f(b, y1, z); glVertex3f(a, y1, z); }
+                    if (f == 1) { float x = q->x0 - 0.08f; glVertex3f(x, y0, a); glVertex3f(x, y0, b); glVertex3f(x, y1, b); glVertex3f(x, y1, a); }
+                    if (f == 3) { float x = q->x1 + 0.08f; glVertex3f(x, y0, a); glVertex3f(x, y0, b); glVertex3f(x, y1, b); glVertex3f(x, y1, a); }
+                }
+            }
+    }
+    glEnd();
+    glEndList();
+}
+
 static void buildCityList(void) {
     cityList = glGenLists(1);
     glNewList(cityList, GL_COMPILE);
@@ -562,9 +668,9 @@ static void buildCityList(void) {
     glColor3f(0.93f, 0.85f, 0.6f);  quadT(EDGE, -600, SHORE - 7, EDGE + 600, -0.02f);   /* areia da praia */
     glColor3f(0.8f, 0.7f, 0.5f);    quadT(SHORE - 7, -600, SHORE, EDGE + 600, -0.02f);  /* areia molhada */
     glColor3f(0.86f, 0.68f, 0.42f); quadT(-600, EDGE, EDGE, EDGE + 600, -0.02f);        /* deserto */
-    glColor3f(0.1f, 0.45f, 0.65f);  quadT(SHORE, -600, SHORE + 600, EDGE + 600, -0.05f); /* mar */
+    glColor3f(0.1f, 0.45f, 0.65f);  quadT(SHORE, -600, SHORE + 600, EDGE + 600, -0.3f); /* mar (as ondas perto do jogador sao desenhadas por cima) */
     glColor3f(0.06f, 0.33f, 0.55f);
-    for (float x = SHORE + 25; x < SHORE + 600; x += 45) quadT(x, -600, x + 18, EDGE + 600, -0.04f); /* mar fundo */
+    for (float x = SHORE + 25; x < SHORE + 600; x += 45) quadT(x, -600, x + 18, EDGE + 600, -0.29f); /* mar fundo */
     /* manchas e ondulacoes na areia do deserto */
     glColor3f(0.8f, 0.62f, 0.38f);
     for (int k = 0; k < 90; k++) {
@@ -613,6 +719,25 @@ static void buildCityList(void) {
             glColor3f(0.62f, 0.62f, 0.6f); box(x0, 0, z0, x1, 0.25f, z1);
             if (isPark[i][j]) { glColor3f(0.3f, 0.6f, 0.25f); box(x0 + 3, 0.25f, z0 + 3, x1 - 3, 0.3f, z1 - 3); }
         }
+    /* postes de luz: duas esquinas de cada quarteirao */
+    nLamp = 0;
+    for (int i = 0; i < N; i++)
+        for (int j = 0; j < N; j++) {
+            float x0 = i * CELL + ROAD / 2 + 0.8f, z0 = j * CELL + ROAD / 2 + 0.8f;
+            float x1 = (i + 1) * CELL - ROAD / 2 - 0.8f, z1 = (j + 1) * CELL - ROAD / 2 - 0.8f;
+            drawLampPost(x0, z0, x0 - 1.8f, z0 - 1.8f, 0.25f); addLamp(x0 - 1.8f, z0 - 1.8f);
+            drawLampPost(x1, z1, x1 + 1.8f, z1 + 1.8f, 0.25f); addLamp(x1 + 1.8f, z1 + 1.8f);
+        }
+    for (float z = EDGE + 30; z < DESERT_END - 20; z += 45) { /* rodovia do deserto */
+        drawLampPost(HWY_X + DRW / 2 + 1.5f, z, HWY_X + DRW / 2 - 1.5f, z, 0); addLamp(HWY_X + DRW / 2 - 1.5f, z);
+    }
+    for (float x = 20; x < EDGE; x += 60) { /* estrada deserto -> praia */
+        if (fabsf(x - HWY_X) < 20) continue;
+        drawLampPost(x, DROAD_Z - DRW / 2 - 1.5f, x, DROAD_Z - DRW / 2 + 1.5f, 0); addLamp(x, DROAD_Z - DRW / 2 + 1.5f);
+    }
+    for (float z = DROAD_Z - 12; z <= DROAD_Z + 12; z += 24) { /* estacionamento da praia */
+        drawLampPost(EDGE + 33, z, EDGE + 30, z, 0); addLamp(EDGE + 30, z);
+    }
     /* muro da borda */
     glColor3f(0.7f, 0.68f, 0.64f);
     float a = -ROAD / 2 - 1, b = WORLD + ROAD / 2 + 1;
@@ -828,6 +953,29 @@ static void respawnPlayer(void) {
 }
 
 static void sharkPlace(Shark *s, int nearPlayer);
+/* jetskis estacionados na beira da agua */
+static const float JETZ[NJET] = {DROAD_Z - 7, DROAD_Z + 7, 60, 300};
+static int jetIdx[NJET] = {-1, -1, -1, -1};
+static void spawnJetskis(void) {
+    static const float col[NJET][3] = {{0.95f, 0.75f, 0.05f}, {0.1f, 0.75f, 0.3f}, {0.9f, 0.15f, 0.15f}, {0.2f, 0.45f, 0.95f}};
+    for (int j = 0; j < NJET; j++) {
+        if (jetIdx[j] >= 0) {
+            Car *o = &cars[jetIdx[j]];
+            if (o->active && o->model == M_JETSKI && o->wreck <= 0) continue;   /* ainda existe */
+        }
+        float jx = SHORE + 2.5f, jz = JETZ[j];
+        if (dist2(jx, jz, P.x, P.z) < 60 && jetIdx[j] >= 0) continue;          /* nao aparece na cara do jogador */
+        Car *c = freeCar();
+        if (!c) return;
+        memset(c, 0, sizeof *c);
+        c->active = 1; c->type = CAR_CIVIL; c->ai = AI_NONE; c->model = M_JETSKI;
+        c->hp = c->maxHp = MODELS[M_JETSKI].hp;
+        c->x = jx; c->z = jz; c->a = PI / 2;
+        c->r = col[j][0]; c->g = col[j][1]; c->b = col[j][2];
+        jetIdx[j] = (int)(c - cars);
+    }
+}
+
 static void initGame(void) {
     memset(&P, 0, sizeof P);
     P.money = 250;
@@ -840,6 +988,7 @@ static void initGame(void) {
     }
     newMission();
     for (int i = 0; i < NSHARK; i++) sharkPlace(&sharks[i], 0);
+    spawnJetskis();
 }
 
 /* sai da garagem ja dentro do carro escolhido */
@@ -1043,7 +1192,7 @@ static void drawShark(Shark *s) {
     float rise = 0;                              /* salto da mordida */
     if (s->lunge > 0) rise = sinf((1 - s->lunge / 0.6f) * PI) * 1.4f;
     glPushMatrix();
-    glTranslatef(s->x, 0, s->z);
+    glTranslatef(s->x, waveH(s->x, s->z), s->z);
     glRotatef(s->a * 57.29578f, 0, 1, 0);
     if (s->state == 3) {                         /* barriga pra cima, afundando */
         float sink = fmaxf(0, 1.2f - s->deadT * 0.2f);
@@ -1223,9 +1372,10 @@ static void updateCars(float dt) {
             c->speed -= c->speed * fminf(1, 2.5f * dt);
             c->x += sinf(c->a) * c->speed * dt; c->z += cosf(c->a) * c->speed * dt;
             pushOut(&c->x, &c->z, 2.0f);
-            if (pd > 340) c->active = 0;
+            if (pd > 340 && c->model != M_JETSKI) c->active = 0;
         }
     }
+    { static float jt = 0; jt += dt; if (jt > 5) { jt = 0; spawnJetskis(); } }
     for (int k = nTraffic; k < NTRAFFIC; k++) { Car *c = freeCar(); if (c) spawnTraffic(c, 150); }
 
     /* policia aparece conforme o nivel de procurado */
@@ -1354,11 +1504,11 @@ static void toggleCar(void) {
         }
         return;
     }
-    if (P.swim) return;
     int best = -1; float bd = 5.5f;
     for (int i = 0; i < MAXCARS; i++) {
         Car *c = &cars[i];
         if (!c->active || c->wreck > 0) continue;
+        if (P.swim && c->model != M_JETSKI) continue;   /* nadando so da pra subir no jetski */
         float d = dist2(c->x, c->z, P.x, P.z);
         if (d < bd) { bd = d; best = i; }
     }
@@ -1378,6 +1528,7 @@ static void toggleCar(void) {
     }
     c->ai = AI_PLAYER; c->direct = 0;
     P.inCar = best;
+    if (c->model == M_JETSKI) say("JETSKI! W ACELERA, A/D VIRA");
     if (!B.inCar && !B.dead) { /* parceiro pula pra dentro */
         for (int q = 0; q < 8; q++) particle(B.x, 1, B.z, 2, 3, 0.95f, 0.95f, 0.95f, 0.4f, 0.2f);
         B.inCar = 1;
@@ -1399,8 +1550,10 @@ static void updatePlayer(float dt, const Uint8 *k, float mdx, int fire) {
         int fw = k[SDL_SCANCODE_W] || k[SDL_SCANCODE_UP], bk = k[SDL_SCANCODE_S] || k[SDL_SCANCODE_DOWN];
         const CarModel *m = &MODELS[c->model];
         int surf = surface(c->x, c->z);
+        int jet = c->model == M_JETSKI;
         float grip = surf == 1 ? 0.68f : surf == 2 ? 0.75f : surf == 3 ? 0.3f : 1.0f; /* areia e agua seguram o carro */
-        if (fw) acc = m->acc * (surf ? 0.75f : 1.0f);
+        if (jet) grip = surf == 3 ? 1.0f : 0.1f;                                      /* jetski: so na agua */
+        if (fw) acc = m->acc * (jet ? (surf == 3 ? 1.0f : 0.2f) : surf ? 0.75f : 1.0f);
         if (bk) acc = c->speed > 0.5f ? -45 : -16;
         c->speed += acc * dt;
         if (!fw && !bk) c->speed -= c->speed * fminf(1, 0.9f * dt);
@@ -1412,6 +1565,15 @@ static void updatePlayer(float dt, const Uint8 *k, float mdx, int fire) {
             if (as > 6 && frand(0, 1) < dt * as * 0.6f)
                 particle(c->x - sinf(c->a) * 2.3f, 0.4f, c->z - cosf(c->a) * 2.3f, 1.2f, 1.5f,
                          surf == 1 ? 0.92f : 0.85f, surf == 1 ? 0.84f : 0.66f, surf == 1 ? 0.6f : 0.42f, 0.9f, 0.35f);
+        } else if (jet && surf == 3) {   /* rastro e jato d'agua do jetski */
+            if (as > 3 && frand(0, 1) < dt * (as * 1.2f + 4)) {
+                float bx = c->x - sinf(c->a) * 1.6f, bz = c->z - cosf(c->a) * 1.6f;
+                particle(bx + frand(-0.3f, 0.3f), 0.3f + waveH(bx, bz), bz + frand(-0.3f, 0.3f), 1.5f, 3 + as * 0.12f, 0.85f, 0.95f, 1, 0.7f, 0.22f);
+            }
+            if (as > 12 && frand(0, 1) < dt * 10) {  /* spray dos lados */
+                float rx = cosf(c->a), rz = -sinf(c->a), sd = frand(0, 1) < 0.5f ? 1 : -1;
+                particle(c->x + rx * sd * 0.7f, 0.3f, c->z + rz * sd * 0.7f, 2.5f, 3, 0.9f, 0.97f, 1, 0.5f, 0.18f);
+            }
         } else if (surf == 3 && as > 1 && frand(0, 1) < dt * (as + 4)) {  /* espirros d'agua */
             particle(c->x + frand(-1, 1), 0.3f, c->z + frand(-1, 1), 2.5f, 4, 0.75f, 0.88f, 1, 0.6f, 0.25f);
         }
@@ -1421,8 +1583,8 @@ static void updatePlayer(float dt, const Uint8 *k, float mdx, int fire) {
         if (k[SDL_SCANCODE_SPACE]) { turn *= 1.6f; c->speed -= c->speed * fminf(1, 1.8f * dt); }
         c->a = wrapA(c->a + turn);
         c->x += sinf(c->a) * c->speed * dt; c->z += cosf(c->a) * c->speed * dt;
-        if (pushOut(&c->x, &c->z, 2.0f)) {
-            if (fabsf(c->speed) > 12) {
+        if (pushOut(&c->x, &c->z, jet ? 1.2f : 2.0f)) {
+            if (fabsf(c->speed) > 12 && !jet) {
                 c->hp -= fabsf(c->speed) * 0.6f;
                 for (int q = 0; q < 8; q++) particle(c->x + sinf(c->a) * 2, 1, c->z + cosf(c->a) * 2, 4, 4, 1, 0.8f, 0.3f, 0.3f, 0.12f);
             }
@@ -1441,6 +1603,10 @@ static void updatePlayer(float dt, const Uint8 *k, float mdx, int fire) {
         int fs = surface(P.x, P.z);
         int wasSwim = P.swim;
         P.swim = P.x > SWIM_AT;
+        if (P.swim && P.x < SHORE + 30) {   /* arrebentacao: a onda empurra pra areia */
+            float c = (sinf(wavePhase(P.x, P.z)) + 1) * 0.5f;
+            P.x -= c * c * 1.6f * dt;
+        }
         if (P.swim) {
             spd = sprint && P.stam > 0 ? 6.5f : 3.6f;  /* nado: shift = braçada forte */
             if (!wasSwim) {
@@ -1643,9 +1809,116 @@ static void updateCamera(float dt) {
     camX += (wx - camX) * s; camY += (wy - camY) * s; camZ += (wz - camZ) * s;
 }
 
+static float smooth01(float a, float b, float x) { float t = clampf((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+
+/* ceu estrelado e lua (sem neblina, sempre atras de tudo) */
+static void drawSky(float night) {
+    if (night < 0.02f) return;
+    glDisable(GL_LIGHTING); glDisable(GL_FOG); glDepthMask(GL_FALSE); glEnable(GL_BLEND);
+    glPushMatrix(); glTranslatef(camX, camY, camZ);
+    glPointSize(2);
+    glBegin(GL_POINTS);
+    unsigned int seed = 12345;
+    for (int i = 0; i < 400; i++) {
+        seed = seed * 1103515245u + 12345u; float u = (seed >> 8 & 0xffff) / 65535.0f;
+        seed = seed * 1103515245u + 12345u; float v = (seed >> 8 & 0xffff) / 65535.0f;
+        seed = seed * 1103515245u + 12345u; float w = (seed >> 8 & 0xffff) / 65535.0f;
+        float th = u * 2 * PI, el = 0.08f + v * 1.4f;
+        float tw = 0.6f + 0.4f * sinf(gtime * (1 + w * 3) + i);
+        glColor4f(1, 1, 0.95f, night * tw * (0.4f + w * 0.6f));
+        glVertex3f(cosf(th) * cosf(el) * 300, sinf(el) * 300, sinf(th) * cosf(el) * 300);
+    }
+    glEnd();
+    /* lua: disco com halo */
+    float mx = -150, my = 160, mz = 200;
+    glBegin(GL_TRIANGLE_FAN);
+    glColor4f(0.95f, 0.95f, 0.85f, night); glVertex3f(mx, my, mz);
+    for (int i = 0; i <= 24; i++) { float t = i * 2 * PI / 24; glVertex3f(mx + cosf(t) * 14, my + sinf(t) * 14, mz - cosf(t) * 4); }
+    glEnd();
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    glBegin(GL_TRIANGLE_FAN);
+    glColor4f(0.6f, 0.65f, 0.8f, 0.35f * night); glVertex3f(mx, my, mz);
+    glColor4f(0.6f, 0.65f, 0.8f, 0);
+    for (int i = 0; i <= 24; i++) { float t = i * 2 * PI / 24; glVertex3f(mx + cosf(t) * 45, my + sinf(t) * 45, mz - cosf(t) * 12); }
+    glEnd();
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glPopMatrix();
+    glDepthMask(GL_TRUE); glDisable(GL_BLEND); glEnable(GL_FOG); glEnable(GL_LIGHTING);
+}
+
+/* circulo de luz no chao (mistura aditiva) */
+static void lightPool(float x, float y, float z, float rad, float r, float g, float b, float a) {
+    glBegin(GL_TRIANGLE_FAN);
+    glColor4f(r, g, b, a); glVertex3f(x, y, z);
+    glColor4f(r, g, b, 0);
+    for (int i = 0; i <= 16; i++) { float t = i * 2 * PI / 16; glVertex3f(x + cosf(t) * rad, y, z + sinf(t) * rad); }
+    glEnd();
+}
+
+/* altura + normal da agua num ponto, cor com espuma nas cristas */
+static void waveVertex(float x, float z, float base) {
+    const float e = 0.6f;
+    float h = waveH(x, z);
+    float nx = waveH(x - e, z) - waveH(x + e, z), nz = waveH(x, z - e) - waveH(x, z + e);
+    glNormal3f(nx, 2 * e, nz);
+    float d = x - SHORE, c = (sinf(wavePhase(x, z)) + 1) * 0.5f;
+    float foam = 0;
+    if (d < 32) foam = smooth01(0.8f, 0.97f, c) * (d < 4 ? 1 : 1 - (d - 4) / 28);   /* arrebentacao */
+    foam = fmaxf(foam, smooth01(0.2f, 0.55f, h) * 0.5f);
+    float deep = fminf(1, d / 40);
+    float r = 0.16f - 0.08f * deep, g = 0.55f - 0.15f * deep, b = 0.7f - 0.1f * deep;    /* raso e mais claro */
+    glColor4f(r + (0.95f - r) * foam, g + (0.97f - g) * foam, b + (1 - b) * foam, 1);
+    glVertex3f(x, base + h, z);
+}
+
+static void drawWaves(void) {
+    float z0 = fmaxf(-ROAD / 2 - 60, P.z - 190), z1 = fminf(DESERT_END + 60, P.z + 190);
+    float xs[64]; int nx = 0;
+    for (float x = SHORE; x < SHORE + 40 && nx < 64; x += 2) xs[nx++] = x;
+    for (float x = SHORE + 40; x <= SHORE + 165 && nx < 64; x += 5) xs[nx++] = x;
+    const float dz = 4, base = -0.05f;
+    glEnable(GL_LIGHTING);
+    for (int i = 0; i + 1 < nx; i++) {
+        glBegin(GL_QUAD_STRIP);
+        for (float z = z0; z <= z1; z += dz) { waveVertex(xs[i], z, base); waveVertex(xs[i + 1], z, base); }
+        glEnd();
+    }
+    /* agua subindo e descendo na areia, com uma linha de espuma na ponta */
+    glDisable(GL_LIGHTING); glEnable(GL_BLEND); glDepthMask(GL_FALSE);
+    float lb = 0.25f + 0.75f * dayL;
+    glBegin(GL_QUAD_STRIP);
+    for (float z = z0; z <= z1; z += dz) {
+        float sw = swash(z);
+        glColor4f(0.25f * lb, 0.6f * lb, 0.75f * lb, 0.5f); glVertex3f(SHORE - sw + 0.5f, 0.0f, z);
+        glColor4f(0.16f * lb, 0.55f * lb, 0.7f * lb, 0.9f); glVertex3f(SHORE + 0.3f, -0.03f, z);
+    }
+    glEnd();
+    glBegin(GL_QUAD_STRIP);
+    for (float z = z0; z <= z1; z += dz) {
+        float sw = swash(z), a = 0.75f * (0.4f + 0.6f * (sinf(WAVE_W * 0.5f * gtime + z * 0.05f + 0.6f) * 0.5f + 0.5f));
+        glColor4f(lb, lb, lb, a); glVertex3f(SHORE - sw - 0.4f, 0.01f, z);
+        glColor4f(lb, lb, lb, 0); glVertex3f(SHORE - sw + 1.4f, 0.01f, z);
+    }
+    glEnd();
+    glDepthMask(GL_TRUE); glDisable(GL_BLEND); glEnable(GL_LIGHTING);
+}
+
 static void render(void) {
+    /* luz do momento do dia */
+    float h = clockH;
+    dayL = smooth01(5, 7, h) - smooth01(18, 20, h);
+    duskL = fmaxf(0, 1 - fabsf(h - 6.2f) / 1.3f) + fmaxf(0, 1 - fabsf(h - 19) / 1.3f);
+    float night = 1 - dayL;
+    float sky[4] = {0.02f + 0.53f * dayL + 0.45f * duskL, 0.03f + 0.72f * dayL + 0.2f * duskL, 0.09f + 0.86f * dayL + 0.05f * duskL, 1};
+    for (int i = 0; i < 3; i++) sky[i] = fminf(1, sky[i]);
+    float amb[4] = {0.2f + 0.25f * dayL, 0.2f + 0.25f * dayL, 0.3f + 0.2f * dayL, 1};
+    float dif[4] = {0.18f + 0.57f * dayL + 0.25f * duskL, 0.2f + 0.52f * dayL + 0.1f * duskL, 0.32f + 0.33f * dayL, 1};
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
+    glLightfv(GL_LIGHT0, GL_DIFFUSE, dif);
+    glFogfv(GL_FOG_COLOR, sky);
+
     glViewport(0, 0, winW, winH);
-    glClearColor(0.55f, 0.75f, 0.95f, 1);
+    glClearColor(sky[0], sky[1], sky[2], 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
     gluPerspective(65, (double)winW / winH, 0.3, 800);
@@ -1656,18 +1929,33 @@ static void render(void) {
     glLightfv(GL_LIGHT0, GL_POSITION, lp);
     glEnable(GL_LIGHTING); glEnable(GL_DEPTH_TEST); glEnable(GL_FOG);
 
+    drawSky(night);
     glCallList(cityList);
+    if (dayL < 0.45f) { glDisable(GL_LIGHTING); glCallList(nightList); glEnable(GL_LIGHTING); } /* janelas acesas */
 
     /* sombras */
     glDisable(GL_LIGHTING); glEnable(GL_BLEND); glDepthMask(GL_FALSE);
     glColor4f(0, 0, 0, 0.35f);
-    for (int i = 0; i < MAXCARS; i++) if (cars[i].active) shadowQuad(cars[i].x, cars[i].z, cars[i].a, 1.3f, 2.5f);
+    for (int i = 0; i < MAXCARS; i++) if (cars[i].active && cars[i].model != M_JETSKI) shadowQuad(cars[i].x, cars[i].z, cars[i].a, 1.3f, 2.5f);
     for (int i = 0; i < MAXPEDS; i++) if (peds[i].active && peds[i].alive) shadowQuad(peds[i].x, peds[i].z, peds[i].a, 0.45f, 0.45f);
     if (P.inCar < 0 && !P.dead && !P.swim) shadowQuad(P.x, P.z, P.a, 0.45f, 0.45f);
     if (!B.inCar && !B.swim && !B.dead) shadowQuad(B.x, B.z, B.a, 0.4f, 0.3f);
     glDepthMask(GL_TRUE); glDisable(GL_BLEND); glEnable(GL_LIGHTING);
 
     for (int i = 0; i < MAXCARS; i++) if (cars[i].active) drawCar(&cars[i]);
+    if (P.inCar >= 0 && cars[P.inCar].model == M_JETSKI) {   /* piloto em pe no jetski, parceiro na garupa */
+        Car *c = &cars[P.inCar];
+        float fx = sinf(c->a), fz = cosf(c->a), y = waveH(c->x, c->z) + 0.45f;
+        glPushMatrix(); glTranslatef(0, y, 0);
+        drawHuman(c->x + fx * 0.05f, c->z + fz * 0.05f, c->a, 0, 0.95f, 0.95f, 0.95f, 0.2f, 0.3f, 0.6f, 0);
+        glPopMatrix();
+        if (B.inCar && !B.dead) {
+            glPushMatrix(); glTranslatef(c->x - fx * 0.85f, y - 0.5f, c->z - fz * 0.85f); glRotatef(c->a * 57.29578f, 0, 1, 0);
+            glScalef(0.36f, 0.36f, 0.36f);
+            drawMascot(gtime * 9, 0, 0, 0, c->speed < 3 ? 1 : 0);
+            glPopMatrix();
+        }
+    }
     for (int i = 0; i < MAXPEDS; i++) {
         Ped *p = &peds[i];
         if (!p->active) continue;
@@ -1690,7 +1978,7 @@ static void render(void) {
         }
     } else if (!B.inCar && B.swim) {   /* nadando: deitado na agua, so costas, cabeca e bracos aparecem */
         int mv = B.amp > 0.2f;
-        glPushMatrix(); glTranslatef(B.x, (mv ? -0.12f : -0.55f) + 0.06f * sinf(gtime * 3), B.z);
+        glPushMatrix(); glTranslatef(B.x, (mv ? -0.07f : -0.42f) + 0.06f * sinf(gtime * 3) + waveH(B.x, B.z), B.z);
         glRotatef(B.a * 57.29578f, 0, 1, 0); glRotatef(mv ? 78 : 20, 1, 0, 0);
         glScalef(0.5f, 0.5f, 0.5f); glTranslatef(0, -2.25f, 0);
         drawMascot(gtime * 9, 0, B.anim, B.amp, 2);
@@ -1706,30 +1994,15 @@ static void render(void) {
     /* boias balancando */
     if (P.x > EDGE - 100)
         for (float z = -ROAD / 2; z < DESERT_END; z += 18) {
-            float by = 0.15f * sinf(gtime * 2 + z * 0.3f);
+            float by = waveH(BUOY_X, z) - 0.05f;
             glColor3f(0.95f, 0.3f, 0.05f); cbox(BUOY_X, 0.25f + by, z, 0.8f, 0.6f, 0.8f);
             glColor3f(0.95f, 0.95f, 0.95f); cbox(BUOY_X, 0.65f + by, z, 0.5f, 0.25f, 0.5f);
         }
     for (int i = 0; i < NSUN; i++) /* banhistas deitados */
         if (sun[i].x > 0 && dist2(sun[i].x, sun[i].z, P.x, P.z) < 250)
             drawHuman(sun[i].x, sun[i].z, sun[i].a, 0, 0.9f, 0.72f, 0.55f, sun[i].sr, sun[i].sg, sun[i].sb, 1);
-    /* espuma das ondas */
-    if (P.x > EDGE - 150) {
-        glDisable(GL_LIGHTING); glEnable(GL_BLEND); glDepthMask(GL_FALSE);
-        for (int w = 0; w < 3; w++) {
-            float ph = fmodf(gtime * 0.25f + w / 3.0f, 1.0f), x = SHORE + 14 - ph * 16;
-            glColor4f(1, 1, 1, 0.55f * sinf(ph * PI));
-            float z0 = fmaxf(-ROAD / 2 - 20, P.z - 260), z1 = P.z + 260;
-            glBegin(GL_QUADS);
-            for (float z = z0; z < z1; z += 8) {
-                float o = sinf(z * 0.07f + w * 2) * 1.2f, o2 = sinf((z + 8) * 0.07f + w * 2) * 1.2f;
-                glVertex3f(x + o, 0.0f, z); glVertex3f(x + o, 0.0f, z + 8);
-                glVertex3f(x + o2 + 1.3f, 0.0f, z + 8); glVertex3f(x + o + 1.3f, 0.0f, z);
-            }
-            glEnd();
-        }
-        glDepthMask(GL_TRUE); glDisable(GL_BLEND); glEnable(GL_LIGHTING);
-    }
+    /* ondas: superficie animada perto do jogador */
+    if (P.x > EDGE - 180) drawWaves();
 
     /* coletaveis */
     for (int i = 0; i < MAXPICK; i++) {
@@ -1768,6 +2041,53 @@ static void render(void) {
             cbox(p->x, p->y, p->z, p->size, p->size, p->size);
         }
 
+    /* luzes da noite: lampadas, poças de luz dos postes e farois */
+    if (night > 0.3f) {
+        float nl = (night - 0.3f) / 0.7f;
+        glDisable(GL_LIGHTING);
+        glColor3f(1, 0.92f, 0.6f);
+        for (int i = 0; i < nLamp; i++)
+            if (dist2(lampX[i], lampZ[i], P.x, P.z) < 300) {
+                float by = groundY(lampX[i], lampZ[i]) > 0 ? 0.25f : 0;
+                cbox(lampX[i], by + 6.0f, lampZ[i], 0.45f, 0.12f, 0.45f);
+            }
+        glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE); glDepthMask(GL_FALSE);
+        for (int i = 0; i < nLamp; i++)
+            if (dist2(lampX[i], lampZ[i], P.x, P.z) < 220) {
+                lightPool(lampX[i], 0.28f, lampZ[i], 10, 1, 0.8f, 0.45f, 0.3f * nl);
+                /* brilho em volta da lampada */
+                glBegin(GL_TRIANGLE_FAN);
+                glColor4f(1, 0.85f, 0.5f, 0.45f * nl); glVertex3f(lampX[i], 6.1f, lampZ[i]);
+                glColor4f(1, 0.85f, 0.5f, 0);
+                for (int k = 0; k <= 12; k++) { float t = k * 2 * PI / 12; glVertex3f(lampX[i] + cosf(t) * 1.6f, 6.1f + sinf(t) * 1.6f, lampZ[i]); }
+                glEnd();
+            }
+        for (int i = 0; i < MAXCARS; i++) {   /* facho dos farois no chao */
+            Car *c = &cars[i];
+            if (!c->active || c->wreck > 0 || c->model == M_JETSKI || dist2(c->x, c->z, P.x, P.z) > 200) continue;
+            float fx = sinf(c->a), fz = cosf(c->a), rx = cosf(c->a), rz = -sinf(c->a);
+            float hl = MODELS[c->model].len / 2, y = groundY(c->x, c->z) + 0.06f;
+            float ox = c->x + fx * hl, oz = c->z + fz * hl;
+            glBegin(GL_TRIANGLES);
+            glColor4f(1, 0.95f, 0.75f, 0.32f * nl);
+            glVertex3f(ox + rx * 0.8f, y, oz + rz * 0.8f); glVertex3f(ox - rx * 0.8f, y, oz - rz * 0.8f);
+            glColor4f(1, 0.95f, 0.75f, 0);
+            glVertex3f(ox + fx * 16 - rx * 4.5f, y, oz + fz * 16 - rz * 4.5f);
+            glColor4f(1, 0.95f, 0.75f, 0.32f * nl);
+            glVertex3f(ox + rx * 0.8f, y, oz + rz * 0.8f);
+            glColor4f(1, 0.95f, 0.75f, 0);
+            glVertex3f(ox + fx * 16 - rx * 4.5f, y, oz + fz * 16 - rz * 4.5f);
+            glVertex3f(ox + fx * 16 + rx * 4.5f, y, oz + fz * 16 + rz * 4.5f);
+            glEnd();
+            /* lanternas traseiras */
+            lightPool(c->x - fx * (hl + 0.6f), y, c->z - fz * (hl + 0.6f), 1.8f, 1, 0.1f, 0.05f, 0.25f * nl);
+            if (c->type == CAR_POLICE && P.wanted > 0) /* giroflex pinta o chao */
+                lightPool(c->x, y, c->z, 7, ((int)(gtime * 6) & 1) ? 1 : 0.1f, 0.1f, ((int)(gtime * 6) & 1) ? 0.1f : 1, 0.3f * nl);
+        }
+        glDepthMask(GL_TRUE); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glDisable(GL_BLEND);
+        glEnable(GL_LIGHTING);
+    }
+
     /* marcadores de missao */
     glEnable(GL_BLEND); glDepthMask(GL_FALSE);
     if (mState == 0) beam(mX, mZ, 1, 0.85f, 0.1f);
@@ -1783,6 +2103,13 @@ static void render(void) {
 
     if (P.hurtT > 0) { glColor4f(0.8f, 0, 0, P.hurtT); rect(0, 0, HW, HH); }
 
+    {   /* relogio */
+        int hh = (int)clockH, mm = (int)((clockH - hh) * 60) / 10 * 10;
+        snprintf(b, sizeof b, "%02d:%02d", hh, mm);
+        text(20, 20, 3, b, 1, 1, 1);
+        const char *per = dayL < 0.2f ? "NOITE" : clockH < 12 ? (dayL < 0.9f ? "AMANHECER" : "MANHA") : (dayL < 0.9f ? "ENTARDECER" : "TARDE");
+        text(20 + textW(b, 3) + 12, 26, 2, per, 0.7f, 0.8f, 1);
+    }
     snprintf(b, sizeof b, "$%08d", P.money);
     text(HW - textW(b, 4) - 24, 20, 4, b, 0.35f, 0.9f, 0.4f);
     glColor4f(0, 0, 0, 0.6f); rect(HW - 228, 60, 204, 16);
@@ -1828,6 +2155,11 @@ static void render(void) {
         textC(18, 3, b, mTime < 10 && ((int)(gtime * 4) & 1) ? 1 : 0.4f, 1, 0.4f);
     }
     if (msgT > 0 && msg[0]) textC(HH * 0.32f, 4, msg, 1, 1, 1);
+    if (P.inCar < 0 && !P.dead)   /* aviso perto de um jetski */
+        for (int i = 0; i < MAXCARS; i++)
+            if (cars[i].active && cars[i].model == M_JETSKI && cars[i].wreck <= 0 && dist2(cars[i].x, cars[i].z, P.x, P.z) < 5.5f) {
+                textC(HH * 0.62f, 3, "E: PILOTAR JETSKI", 0.3f, 1, 1); break;
+            }
     if (hintT > 0) {
         text(20, HH - 290, 2, "WASD: MOVER   MOUSE/SETAS: GIRAR   SHIFT: CORRER", 1, 1, 1);
         text(20, HH - 272, 2, "CLIQUE/ESPACO: ATIRAR   E: ENTRAR/SAIR DO CARRO", 1, 1, 1);
@@ -1856,6 +2188,10 @@ static void render(void) {
         if (cars[i].active && cars[i].type == CAR_POLICE && cars[i].wreck <= 0) {
             if ((int)(gtime * 6) & 1) glColor4f(1, 0.1f, 0.1f, 1); else glColor4f(0.2f, 0.3f, 1, 1);
             rect(MX(cars[i].x) - 3, MY(cars[i].z) - 3, 6, 6);
+        }
+    for (int j = 0; j < NJET; j++)   /* jetskis */
+        if (jetIdx[j] >= 0 && cars[jetIdx[j]].active && cars[jetIdx[j]].model == M_JETSKI && jetIdx[j] != P.inCar) {
+            glColor4f(0.2f, 1, 1, 1); rect(MX(cars[jetIdx[j]].x) - 2.5f, MY(cars[jetIdx[j]].z) - 2.5f, 5, 5);
         }
     if (P.x > SHORE - 20)
         for (int i = 0; i < NSHARK; i++)
@@ -1973,7 +2309,7 @@ static void renderGarage(void) {
         if (i == gColor) { glColor4f(1, 1, 1, 1); rect(cx - 3, py + 243, 30, 30); }
         glColor4f(CARCOL[i][0], CARCOL[i][1], CARCOL[i][2], 1); rect(cx, py + 246, 24, 24);
     }
-    snprintf(b, sizeof b, "%d / %d", gModel + 1, NMODELS);
+    snprintf(b, sizeof b, "%d / %d", gModel + 1, NGARAGE);
     text(px + 410 - textW(b, 2), py + 288, 2, b, 0.6f, 0.6f, 0.6f);
 
     glColor4f(0, 0, 0, 0.55f); rect(0, HH - 60, HW, 60);
@@ -2074,8 +2410,8 @@ static void endIntro(void) {
 }
 
 static void garageKey(SDL_Scancode sc) {
-    if (sc == SDL_SCANCODE_A || sc == SDL_SCANCODE_LEFT) gModel = (gModel + NMODELS - 1) % NMODELS;
-    else if (sc == SDL_SCANCODE_D || sc == SDL_SCANCODE_RIGHT) gModel = (gModel + 1) % NMODELS;
+    if (sc == SDL_SCANCODE_A || sc == SDL_SCANCODE_LEFT) gModel = (gModel + NGARAGE - 1) % NGARAGE;
+    else if (sc == SDL_SCANCODE_D || sc == SDL_SCANCODE_RIGHT) gModel = (gModel + 1) % NGARAGE;
     else if (sc == SDL_SCANCODE_W || sc == SDL_SCANCODE_UP) gColor = (gColor + NCOLORS - 1) % NCOLORS;
     else if (sc == SDL_SCANCODE_S || sc == SDL_SCANCODE_DOWN) gColor = (gColor + 1) % NCOLORS;
     else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER || sc == SDL_SCANCODE_SPACE) leaveGarage();
@@ -2122,6 +2458,7 @@ int main(int argc, char **argv) {
     initGL();
     genCity();
     buildCityList();
+    buildNightList();
     initGame();
     camX = P.x - 7; camZ = P.z - 7;
 
@@ -2165,6 +2502,8 @@ int main(int argc, char **argv) {
         }
         if (msgT > 0) msgT -= dt;
         if (hintT > 0) hintT -= dt;
+        clockH += dt / HOUR_SECS;
+        if (clockH >= 24) clockH -= 24;
         updatePlayer(dt, k, mdx, fire);
         updateCars(dt);
         updatePeds(dt);
